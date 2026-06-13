@@ -170,6 +170,161 @@
       sleep:    { wrap: 'bg-slate-800 ring-1 ring-slate-700',    time: 'text-slate-400',   label: 'text-white',       sub: 'text-slate-400', dot: 'bg-slate-800' },
     };
 
+    /* ------------------------------------------------------------
+       Render a day to an iPhone-sized PNG (offline, pure canvas)
+    ------------------------------------------------------------ */
+    // hex equivalents of the THEMES palette, for drawing to canvas
+    const PNG_COLORS = {
+      sun:      { bg: '#fffbeb', ring: '#fde68a', time: '#d97706', label: '#78350f', sub: '#64748b', dot: '#fbbf24' },
+      lift:     { bg: '#f5f3ff', ring: '#ddd6fe', time: '#7c3aed', label: '#4c1d95', sub: '#64748b', dot: '#8b5cf6' },
+      cardio:   { bg: '#ecfeff', ring: '#a5f3fc', time: '#0891b2', label: '#164e63', sub: '#64748b', dot: '#06b6d4' },
+      meal:     { bg: '#ecfdf5', ring: '#a7f3d0', time: '#059669', label: '#064e3b', sub: '#64748b', dot: '#10b981' },
+      commute:  { bg: '#f5f5f4', ring: '#e7e5e4', time: '#78716c', label: '#44403c', sub: '#78716c', dot: '#a8a29e' },
+      work1:    { bg: '#f0f9ff', ring: '#bae6fd', time: '#0284c7', label: '#0c4a6e', sub: '#64748b', dot: '#0ea5e9' },
+      work2:    { bg: '#f0fdfa', ring: '#99f6e4', time: '#0d9488', label: '#134e4a', sub: '#64748b', dot: '#14b8a6' },
+      free:     { bg: '#fff1f2', ring: '#fb7185', time: '#e11d48', label: '#881337', sub: '#9f1239', dot: '#f43f5e', dashed: true },
+      meditate: { bg: '#eef2ff', ring: '#c7d2fe', time: '#4f46e5', label: '#312e81', sub: '#64748b', dot: '#6366f1' },
+      winddown: { bg: '#f1f5f9', ring: '#e2e8f0', time: '#64748b', label: '#334155', sub: '#64748b', dot: '#94a3b8' },
+      sleep:    { bg: '#1e293b', ring: '#334155', time: '#94a3b8', label: '#ffffff', sub: '#94a3b8', dot: '#64748b' },
+    };
+    const CO_HEX = { yellow: '#FCD116', blue: '#003893', red: '#CE1126' };
+    const SANS = '-apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+    const EMOJI = '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif';
+
+    function roundRectPath(ctx, x, y, w, h, r) {
+      if (ctx.roundRect) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); return; }
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+      ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+    }
+    function drawFlagStripe(ctx, x, y, w, h) {
+      const a = w * 0.5, b = w * 0.25;
+      ctx.fillStyle = CO_HEX.yellow; ctx.fillRect(x, y, a, h);
+      ctx.fillStyle = CO_HEX.blue;   ctx.fillRect(x + a, y, b, h);
+      ctx.fillStyle = CO_HEX.red;    ctx.fillRect(x + a + b, y, b, h);
+    }
+    function wrapLines(ctx, text, maxW, maxLines) {
+      const words = String(text).split(/\s+/).filter(Boolean);
+      const lines = [];
+      let cur = '';
+      for (let i = 0; i < words.length; i++) {
+        const test = cur ? cur + ' ' + words[i] : words[i];
+        if (ctx.measureText(test).width <= maxW || !cur) cur = test;
+        else { lines.push(cur); cur = words[i]; }
+      }
+      if (cur) lines.push(cur);
+      if (lines.length > maxLines) {
+        const kept = lines.slice(0, maxLines);
+        let last = kept[maxLines - 1];
+        while (ctx.measureText(last + '…').width > maxW && last.length) last = last.slice(0, -1);
+        kept[maxLines - 1] = last.replace(/\s+$/, '') + '…';
+        return kept;
+      }
+      return lines;
+    }
+
+    function renderDayCanvas(dayName) {
+      const W = 1290, H = 2796;
+      const canvas = document.createElement('canvas');
+      canvas.width = W; canvas.height = H;
+      const ctx = canvas.getContext('2d');
+      const t = TRAINING[dayName];
+      const blocks = buildRoutine(dayName);
+      const PADX = 70;
+
+      // background + top flag stripe
+      ctx.fillStyle = '#fdfbf3'; ctx.fillRect(0, 0, W, H);
+      drawFlagStripe(ctx, 0, 0, W, 26);
+
+      // header
+      ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
+      ctx.fillStyle = '#94a3b8'; ctx.font = `600 32px ${SANS}`;
+      ctx.fillText('WEEKDAY ROUTINE · 24H CLOCK', PADX, 118);
+      ctx.fillStyle = '#0f172a'; ctx.font = `800 100px ${SANS}`;
+      ctx.fillText(dayName, PADX, 212);
+      ctx.fillStyle = (t.kind === 'lift' ? PNG_COLORS.lift.time : PNG_COLORS.cardio.time);
+      ctx.font = `700 46px ${SANS}`;
+      ctx.fillText(t.title, PADX, 274);
+      ctx.strokeStyle = '#e2e8f0'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(PADX, 312); ctx.lineTo(W - PADX, 312); ctx.stroke();
+
+      // timeline geometry
+      const railX = 322, timeX = 268, cardX = 372, cardW = (W - 60) - cardX;
+      const pad = 30, innerW = cardW - pad * 2, labelH = 56;
+      const fontTime = `800 38px ${SANS}`, fontLabel = `800 44px ${SANS}`, fontDetail = `400 32px ${SANS}`;
+
+      // measure rows
+      let y = 348;
+      const rows = blocks.map(b => {
+        const c = PNG_COLORS[b.theme] || PNG_COLORS.commute;
+        ctx.font = fontDetail;
+        const lines = b.detail ? wrapLines(ctx, b.detail, innerW, b.big ? 3 : 2) : [];
+        const detailH = lines.length ? (10 + lines.length * 40) : 0;
+        const cardH = pad + labelH + detailH + pad;
+        const row = { b, c, lines, y, cardH, dotY: y + pad + 22 };
+        y += cardH + 22;
+        return row;
+      });
+
+      // connecting rail
+      ctx.strokeStyle = '#cbd5e1'; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(railX, rows[0].dotY); ctx.lineTo(railX, rows[rows.length - 1].dotY); ctx.stroke();
+
+      rows.forEach(r => {
+        const { b, c, lines, y, cardH, dotY } = r;
+        // card
+        roundRectPath(ctx, cardX, y, cardW, cardH, 28);
+        ctx.fillStyle = c.bg; ctx.fill();
+        if (c.dashed) { ctx.save(); ctx.setLineDash([15, 11]); ctx.strokeStyle = c.ring; ctx.lineWidth = 4; ctx.stroke(); ctx.restore(); }
+        else { ctx.strokeStyle = c.ring; ctx.lineWidth = 2; ctx.stroke(); }
+        // time (right-aligned, centered on dot)
+        ctx.fillStyle = c.time; ctx.font = fontTime; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+        ctx.fillText(b.time, timeX, dotY);
+        // dot
+        ctx.beginPath(); ctx.arc(railX, dotY, 15, 0, Math.PI * 2);
+        ctx.fillStyle = c.dot; ctx.fill();
+        ctx.lineWidth = 6; ctx.strokeStyle = '#fdfbf3'; ctx.stroke();
+        // icon + label
+        ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+        const labelY = y + pad + 24;
+        let tx = cardX + pad;
+        if (b.icon) { ctx.font = `40px ${EMOJI}`; ctx.fillStyle = c.label; ctx.fillText(b.icon, tx, labelY); tx += ctx.measureText(b.icon).width + 14; }
+        ctx.font = fontLabel; ctx.fillStyle = c.label; ctx.fillText(b.label, tx, labelY);
+        tx += ctx.measureText(b.label).width + 16;
+        if (b.train) {
+          ctx.font = `800 26px ${SANS}`;
+          const pillW = ctx.measureText(b.train).width + 30, pillH = 40;
+          roundRectPath(ctx, tx, labelY - pillH / 2, pillW, pillH, 20);
+          ctx.globalAlpha = 0.16; ctx.fillStyle = c.time; ctx.fill(); ctx.globalAlpha = 1;
+          ctx.fillStyle = c.time; ctx.fillText(b.train, tx + 15, labelY + 1);
+        }
+        // detail
+        ctx.font = fontDetail; ctx.fillStyle = c.sub; ctx.textBaseline = 'alphabetic';
+        let dy = y + pad + labelH + 30;
+        lines.forEach(line => { ctx.fillText(line, cardX + pad, dy); dy += 40; });
+      });
+
+      // footer
+      drawFlagStripe(ctx, W / 2 - 70, H - 122, 140, 30);
+      ctx.fillStyle = '#64748b'; ctx.font = `700 32px ${SANS}`; ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
+      ctx.fillText('Rutina', W / 2, H - 58);
+      ctx.textAlign = 'left';
+      return canvas;
+    }
+
+    function downloadCanvas(canvas, filename) {
+      return new Promise(resolve => {
+        canvas.toBlob(blob => {
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url; a.download = filename;
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => { URL.revokeObjectURL(url); resolve(); }, 250);
+        }, 'image/png');
+      });
+    }
+
     // one row of the unified timeline: a time label, a colored node on a connecting rail, and the block content
     function TimelineRow({ block, first, last }) {
       const th = THEMES[block.theme] || THEMES.commute;
@@ -248,8 +403,24 @@
       const todayName = DAY_NAMES[new Date().getDay()];
       const defaultDay = WEEKDAYS.includes(todayName) ? todayName : 'Monday';
       const [selDay, setSelDay] = useState(defaultDay);
+      const [busy, setBusy] = useState('');
       const blocks = useMemo(() => buildRoutine(selDay), [selDay]);
       const isToday = selDay === todayName;
+
+      async function downloadDay(dayName) {
+        setBusy('one');
+        await new Promise(r => setTimeout(r, 30)); // let the spinner paint
+        await downloadCanvas(renderDayCanvas(dayName), `rutina-${dayName.toLowerCase()}.png`);
+        setBusy('');
+      }
+      async function downloadAll() {
+        setBusy('all');
+        for (const d of WEEKDAYS) {
+          await downloadCanvas(renderDayCanvas(d), `rutina-${d.toLowerCase()}.png`);
+          await new Promise(r => setTimeout(r, 400));
+        }
+        setBusy('');
+      }
 
       return (
         <div className="mx-auto max-w-2xl px-4 py-5">
@@ -272,6 +443,22 @@
               {blocks.map((b, i) => (
                 <TimelineRow key={i} block={b} first={i === 0} last={i === blocks.length - 1} />
               ))}
+            </div>
+          </div>
+
+          {/* save each day as an iPhone-sized PNG */}
+          <div className="mt-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <h2 className="text-sm font-bold text-slate-800">Save as image 🇨🇴</h2>
+            <p className="mb-3 mt-0.5 text-xs text-slate-500">iPhone-sized PNG (1290 × 2796) — download, then save to Photos or set as wallpaper.</p>
+            <div className="flex flex-wrap gap-2">
+              <button onClick={() => downloadDay(selDay)} disabled={!!busy}
+                className="rounded-xl bg-co-blue px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-co-navy disabled:opacity-50">
+                {busy === 'one' ? 'Rendering…' : `⬇ This day (${selDay})`}
+              </button>
+              <button onClick={downloadAll} disabled={!!busy}
+                className="rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
+                {busy === 'all' ? 'Rendering 5…' : '⬇ All 5 days'}
+              </button>
             </div>
           </div>
         </div>
