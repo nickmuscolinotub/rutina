@@ -1,0 +1,914 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#003893" />
+  <title>Rutina 🇨🇴 — Routine + Tracker</title>
+
+  <!-- PWA: installable + offline -->
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="./icons/icon-180.png" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Rutina" />
+
+  <!-- vendored locally so the app runs with no network -->
+  <script src="./vendor/react.production.min.js"></script>
+  <script src="./vendor/react-dom.production.min.js"></script>
+  <script src="./vendor/babel.min.js"></script>
+  <script src="./vendor/tailwind.js"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            // Colombian flag palette
+            co: {
+              yellow: '#FCD116',
+              blue: '#003893',
+              red: '#CE1126',
+              navy: '#002a6e',
+            },
+          },
+        },
+      },
+    };
+  </script>
+  <style>
+    html { -webkit-text-size-adjust: 100%; }
+    body { -webkit-tap-highlight-color: transparent; overscroll-behavior-y: none; }
+    /* hide number input spinners on mobile for cleaner look */
+    input[type=number]::-webkit-inner-spin-button,
+    input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+    input[type=number] { -moz-appearance: textfield; }
+    .safe-bottom { padding-bottom: env(safe-area-inset-bottom); }
+  </style>
+</head>
+<body class="bg-[#fdfbf3] text-slate-900 antialiased">
+  <div id="root"></div>
+
+  <script type="text/babel" data-presets="react">
+    const { useState, useEffect, useMemo, useCallback } = React;
+
+    /* ============================================================
+       PERSISTENCE
+    ============================================================ */
+    function useLocalStorage(key, initialValue) {
+      const [value, setValue] = useState(() => {
+        try {
+          const raw = window.localStorage.getItem(key);
+          return raw != null ? JSON.parse(raw) : initialValue;
+        } catch (e) {
+          return initialValue;
+        }
+      });
+      useEffect(() => {
+        try {
+          window.localStorage.setItem(key, JSON.stringify(value));
+        } catch (e) {}
+      }, [key, value]);
+      return [value, setValue];
+    }
+
+    /* ============================================================
+       DATE HELPERS
+    ============================================================ */
+    const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+    function isoDate(d) {
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    }
+    function todayIso() { return isoDate(new Date()); }
+    function addDays(iso, n) {
+      const d = new Date(iso + 'T00:00:00');
+      d.setDate(d.getDate() + n);
+      return isoDate(d);
+    }
+    function prettyDate(iso) {
+      const d = new Date(iso + 'T00:00:00');
+      return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+    }
+    function weekdayOf(iso) {
+      return new Date(iso + 'T00:00:00').getDay();
+    }
+
+    function uid() {
+      return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    }
+
+    /* ============================================================
+       ROUTINE DATA
+    ============================================================ */
+    const TRAINING = {
+      Monday:    { title: 'Resistance: PUSH', tag: 'PUSH',  kind: 'lift' },
+      Tuesday:   { title: 'Zone 2 cardio', sub: 'Brisk / incline walk · 30 min · talk-test easy', tag: 'Z2', kind: 'cardio' },
+      Wednesday: { title: 'Resistance: PULL', tag: 'PULL', kind: 'lift' },
+      Thursday:  { title: 'Zone 2 cardio', sub: 'Brisk / incline walk · 30 min · talk-test easy', tag: 'Z2', kind: 'cardio' },
+      Friday:    { title: 'Resistance: LEGS', tag: 'LEGS', kind: 'lift' },
+    };
+
+    // the shared weekday protocol — identical every day except the training block (passed in)
+    function buildRoutine(dayName) {
+      const t = TRAINING[dayName];
+      return [
+        { time: '06:00', label: 'Wake + head to gym', detail: 'Hydrate + electrolytes · get changed · walk to gym = morning sunlight', icon: '☀️', theme: 'sun', anchor: true },
+        { time: '06:30', label: t.title, detail: t.sub || 'Fasted · 1 hr · 06:30 – 07:30', icon: t.kind === 'cardio' ? '🚶' : '🏋️', theme: t.kind === 'cardio' ? 'cardio' : 'lift', train: t.tag, anchor: true },
+        { time: '07:30', label: 'Breakfast', detail: '40g protein + carbs · post-workout refuel', icon: '🍳', theme: 'meal' },
+        { time: '08:30', label: 'Head to café', detail: 'First caffeine', icon: '☕', theme: 'commute' },
+        { time: '09:00', label: 'Work Session 1', detail: 'Café · 09:00 – 11:00 · last caffeine by 11:00', icon: '💻', theme: 'work1' },
+        { time: '11:00', label: 'Continue at home', detail: 'Work session continues · 11:00 – 12:00', icon: '🏠', theme: 'work1' },
+        { time: '12:00', label: 'Lunch', detail: '40g protein + midday sunlight walk', icon: '🥗', theme: 'meal' },
+        { time: '13:00', label: 'Work Session 2', detail: 'Home · ends when done — then the evening is yours', icon: '💻', theme: 'work2' },
+        { time: 'libre', label: 'Free Evening', detail: 'Work is done → full freedom: writing, reading, creativity, errands, dinner (40g protein + carbs to fuel tomorrow). No fixed structure.', icon: '✨', theme: 'free', big: true },
+        { time: '21:00', label: 'Meditation', detail: 'The one fixed point in the evening · ~25 min · right before wind-down', icon: '🧘', theme: 'meditate', anchor: true },
+        { time: '21:30', label: 'Wind-down', detail: 'Low light · minimal screens · until 22:00', icon: '🌙', theme: 'winddown' },
+        { time: '22:00', label: 'Sleep', detail: 'Lights out', icon: '😴', theme: 'sleep', anchor: true },
+      ];
+    }
+
+    const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
+    const WEEKEND = [
+      { day: 'Saturday', title: 'Zone 2 walk', detail: '45 min · easy pace', icon: '🚶' },
+      { day: 'Sunday', title: 'Rest / long hike', detail: 'Recover · move outdoors', icon: '⛰️' },
+    ];
+
+    /* ============================================================
+       SHARED UI
+    ============================================================ */
+    function Tag({ children, color = 'slate' }) {
+      const map = {
+        slate: 'bg-slate-100 text-slate-600',
+        amber: 'bg-amber-100 text-amber-700',
+        blue: 'bg-blue-100 text-blue-700',
+        green: 'bg-emerald-100 text-emerald-700',
+        violet: 'bg-violet-100 text-violet-700',
+        cyan: 'bg-cyan-100 text-cyan-700',
+      };
+      return <span className={`inline-block rounded-full px-2 py-0.5 text-[11px] font-semibold tracking-wide ${map[color]}`}>{children}</span>;
+    }
+
+    /* ============================================================
+       TAB 1 — DAILY ROUTINE
+    ============================================================ */
+    // each event type gets its own color theme so blocks are easy to tell apart at a glance
+    const THEMES = {
+      sun:      { wrap: 'bg-amber-50 ring-1 ring-amber-200',     time: 'text-amber-600',   label: 'text-amber-900',   sub: 'text-slate-500', dot: 'bg-amber-400' },
+      lift:     { wrap: 'bg-violet-50 ring-1 ring-violet-200',   time: 'text-violet-600',  label: 'text-violet-900',  sub: 'text-slate-500', dot: 'bg-violet-500' },
+      cardio:   { wrap: 'bg-cyan-50 ring-1 ring-cyan-200',       time: 'text-cyan-600',    label: 'text-cyan-900',    sub: 'text-slate-500', dot: 'bg-cyan-500' },
+      meal:     { wrap: 'bg-emerald-50 ring-1 ring-emerald-200', time: 'text-emerald-600', label: 'text-emerald-900', sub: 'text-slate-500', dot: 'bg-emerald-500' },
+      commute:  { wrap: 'bg-stone-100 ring-1 ring-stone-200',    time: 'text-stone-500',   label: 'text-stone-700',   sub: 'text-stone-500', dot: 'bg-stone-400' },
+      work1:    { wrap: 'bg-sky-50 ring-1 ring-sky-200',         time: 'text-sky-600',     label: 'text-sky-900',     sub: 'text-slate-500', dot: 'bg-sky-500' },
+      work2:    { wrap: 'bg-teal-50 ring-1 ring-teal-200',       time: 'text-teal-600',    label: 'text-teal-900',    sub: 'text-slate-500', dot: 'bg-teal-500' },
+      free:     { wrap: 'bg-rose-50 ring-1 ring-rose-200',       time: 'text-rose-600',    label: 'text-rose-900',    sub: 'text-rose-700/80', dot: 'bg-rose-500' },
+      meditate: { wrap: 'bg-indigo-50 ring-1 ring-indigo-200',   time: 'text-indigo-600',  label: 'text-indigo-900',  sub: 'text-slate-500', dot: 'bg-indigo-500' },
+      winddown: { wrap: 'bg-slate-100 ring-1 ring-slate-200',    time: 'text-slate-500',   label: 'text-slate-700',   sub: 'text-slate-500', dot: 'bg-slate-400' },
+      sleep:    { wrap: 'bg-slate-800 ring-1 ring-slate-700',    time: 'text-slate-400',   label: 'text-white',       sub: 'text-slate-400', dot: 'bg-slate-800' },
+    };
+
+    // one row of the unified timeline: a time label, a colored node on a connecting rail, and the block content
+    function TimelineRow({ block, first, last }) {
+      const th = THEMES[block.theme] || THEMES.commute;
+      const trainColor = block.theme === 'lift' ? 'violet' : block.theme === 'cardio' ? 'cyan' : 'slate';
+      const card = block.big
+        ? 'bg-rose-50 border-2 border-dashed border-rose-300 py-6'
+        : `${th.wrap} py-3`;
+      return (
+        <div className="flex items-stretch gap-3">
+          {/* time */}
+          <div className="w-12 shrink-0 pt-3 text-right sm:w-16">
+            <span className={`text-xs font-bold tabular-nums ${th.time}`}>{block.time}</span>
+          </div>
+          {/* rail */}
+          <div className="relative flex w-5 shrink-0 justify-center">
+            <span className={`absolute left-1/2 -translate-x-1/2 w-0.5 bg-slate-200 ${first ? 'top-5' : 'top-0'} ${last ? 'h-5' : 'bottom-0'}`}></span>
+            <span className={`relative z-10 mt-3.5 h-3.5 w-3.5 rounded-full ring-4 ring-slate-50 ${th.dot}`}></span>
+          </div>
+          {/* content */}
+          <div className={`mb-2 min-w-0 flex-1 rounded-xl px-3.5 ${card}`}>
+            <div className="flex items-center gap-1.5">
+              {block.icon && <span className="text-base leading-none">{block.icon}</span>}
+              <span className={`${block.big ? 'text-base' : 'text-sm'} font-bold ${th.label}`}>{block.label}</span>
+              {block.train && <Tag color={trainColor}>{block.train}</Tag>}
+            </div>
+            {block.detail && <p className={`mt-0.5 text-xs leading-snug ${th.sub}`}>{block.detail}</p>}
+          </div>
+        </div>
+      );
+    }
+
+    const DAY_ABBR = { Monday: 'Mon', Tuesday: 'Tue', Wednesday: 'Wed', Thursday: 'Thu', Friday: 'Fri' };
+
+    // the one thing that varies day-to-day: pick a day to slot its workout into the timeline
+    function TrainingSplit({ selected, today, onSelect }) {
+      return (
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="mb-3 flex items-baseline justify-between">
+            <h2 className="text-sm font-bold text-slate-800">🏋️ Training split</h2>
+            <span className="text-xs text-slate-400">tap a day to preview</span>
+          </div>
+          <div className="grid grid-cols-5 gap-2">
+            {WEEKDAYS.map(d => {
+              const t = TRAINING[d];
+              const isLift = t.kind === 'lift';
+              const sel = d === selected;
+              const isToday = d === today;
+              const selBg = isLift ? 'bg-violet-600 border-violet-600' : 'bg-cyan-600 border-cyan-600';
+              const idleText = isLift ? 'text-violet-700' : 'text-cyan-700';
+              return (
+                <button key={d} onClick={() => onSelect(d)}
+                  className={`relative flex flex-col items-center rounded-xl border px-1 py-2.5 transition ${sel ? `${selBg} text-white shadow-sm` : 'border-slate-200 bg-white hover:bg-slate-50'}`}>
+                  {isToday && <span className={`absolute -top-1.5 right-1.5 h-2 w-2 rounded-full ring-2 ring-white ${sel ? 'bg-white' : 'bg-amber-400'}`} title="Today"></span>}
+                  <span className={`text-[11px] font-bold uppercase tracking-wide ${sel ? 'text-white/80' : 'text-slate-400'}`}>{DAY_ABBR[d]}</span>
+                  <span className={`mt-0.5 text-sm font-extrabold ${sel ? 'text-white' : idleText}`}>{t.tag}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="mt-3 flex gap-2">
+            {WEEKEND.map(w => (
+              <div key={w.day} className="flex flex-1 items-center gap-2 rounded-xl bg-slate-50 px-3 py-2">
+                <span className="text-lg">{w.icon}</span>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-700">{w.day}</div>
+                  <div className="truncate text-[11px] text-slate-500">{w.title} · {w.detail}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    function DailyRoutine() {
+      const todayName = DAY_NAMES[new Date().getDay()];
+      const defaultDay = WEEKDAYS.includes(todayName) ? todayName : 'Monday';
+      const [selDay, setSelDay] = useState(defaultDay);
+      const blocks = useMemo(() => buildRoutine(selDay), [selDay]);
+      const isToday = selDay === todayName;
+
+      return (
+        <div className="mx-auto max-w-2xl px-4 py-5">
+          <div className="mb-4">
+            <h1 className="text-2xl font-extrabold tracking-tight">Weekday Routine</h1>
+            <p className="text-sm text-slate-500">One protocol, Monday – Friday — only the workout changes.</p>
+          </div>
+
+          <div className="mb-4"><TrainingSplit selected={selDay} today={todayName} onSelect={setSelDay} /></div>
+
+          {/* unified timeline */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 pb-2 shadow-sm">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-sm font-bold text-slate-800">The day</h2>
+              <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600">
+                {isToday ? `Today · ${selDay}` : selDay} workout
+              </span>
+            </div>
+            <div>
+              {blocks.map((b, i) => (
+                <TimelineRow key={i} block={b} first={i === 0} last={i === blocks.length - 1} />
+              ))}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    /* ============================================================
+       TAB 2a — WORKOUT LOG
+    ============================================================ */
+    const WORKOUT_TYPES = ['Push', 'Pull', 'Legs', 'Zone 2', 'Other'];
+    const TYPE_COLOR = { Push: 'violet', Pull: 'violet', Legs: 'violet', 'Zone 2': 'blue', Other: 'slate' };
+
+    function suggestTypeFor(iso) {
+      const map = { 1: 'Push', 2: 'Zone 2', 3: 'Pull', 4: 'Zone 2', 5: 'Legs', 6: 'Zone 2', 0: 'Other' };
+      return map[weekdayOf(iso)] || 'Other';
+    }
+
+    function NumberField({ value, onChange, placeholder, suffix }) {
+      return (
+        <div className="relative flex-1">
+          <input
+            type="number" inputMode="decimal" value={value} placeholder={placeholder}
+            onChange={e => onChange(e.target.value)}
+            className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-base focus:border-co-blue focus:outline-none focus:ring-1 focus:ring-co-blue"
+          />
+          {suffix && <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400">{suffix}</span>}
+        </div>
+      );
+    }
+
+    function WorkoutForm({ onSave, onCancel }) {
+      const [date, setDate] = useState(todayIso());
+      const [type, setType] = useState(suggestTypeFor(todayIso()));
+      const [exercises, setExercises] = useState([{ id: uid(), name: '', sets: [{ weight: '', reps: '' }] }]);
+      const [cardio, setCardio] = useState({ duration: '', distance: '', incline: '' });
+      const [notes, setNotes] = useState('');
+
+      const isCardio = type === 'Zone 2';
+
+      function changeDate(d) {
+        setDate(d);
+      }
+
+      function updateExercise(id, patch) {
+        setExercises(xs => xs.map(x => x.id === id ? { ...x, ...patch } : x));
+      }
+      function updateSet(exId, setIdx, patch) {
+        setExercises(xs => xs.map(x => {
+          if (x.id !== exId) return x;
+          const sets = x.sets.map((s, i) => i === setIdx ? { ...s, ...patch } : s);
+          return { ...x, sets };
+        }));
+      }
+      function addSet(exId) {
+        setExercises(xs => xs.map(x => {
+          if (x.id !== exId) return x;
+          const last = x.sets[x.sets.length - 1] || { weight: '', reps: '' };
+          return { ...x, sets: [...x.sets, { weight: last.weight, reps: last.reps }] };
+        }));
+      }
+      function removeSet(exId, setIdx) {
+        setExercises(xs => xs.map(x => x.id === exId ? { ...x, sets: x.sets.filter((_, i) => i !== setIdx) } : x));
+      }
+      function addExercise() {
+        setExercises(xs => [...xs, { id: uid(), name: '', sets: [{ weight: '', reps: '' }] }]);
+      }
+      function removeExercise(id) {
+        setExercises(xs => xs.filter(x => x.id !== id));
+      }
+
+      function handleSave() {
+        const entry = {
+          id: uid(), date, type, notes: notes.trim(),
+          createdAt: new Date().toISOString(),
+        };
+        if (isCardio) {
+          entry.cardio = {
+            duration: cardio.duration ? Number(cardio.duration) : null,
+            distance: cardio.distance ? Number(cardio.distance) : null,
+            incline: cardio.incline ? Number(cardio.incline) : null,
+          };
+        } else {
+          entry.exercises = exercises
+            .filter(x => x.name.trim())
+            .map(x => ({
+              name: x.name.trim(),
+              sets: x.sets
+                .filter(s => s.weight !== '' || s.reps !== '')
+                .map(s => ({ weight: s.weight === '' ? null : Number(s.weight), reps: s.reps === '' ? null : Number(s.reps) })),
+            }));
+        }
+        onSave(entry);
+      }
+
+      return (
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="mb-4 grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="mb-1 block text-xs font-semibold text-slate-500">Date</span>
+              <input type="date" value={date} onChange={e => changeDate(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-base focus:border-co-blue focus:outline-none focus:ring-1 focus:ring-co-blue" />
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-xs font-semibold text-slate-500">Type</span>
+              <select value={type} onChange={e => setType(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-base focus:border-co-blue focus:outline-none focus:ring-1 focus:ring-co-blue">
+                {WORKOUT_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+              </select>
+            </label>
+          </div>
+
+          {isCardio ? (
+            <div className="mb-4 grid grid-cols-3 gap-3">
+              <label className="block">
+                <span className="mb-1 block text-xs font-semibold text-slate-500">Duration</span>
+                <NumberField value={cardio.duration} onChange={v => setCardio(c => ({ ...c, duration: v }))} placeholder="30" suffix="min" />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-xs font-semibold text-slate-500">Distance</span>
+                <NumberField value={cardio.distance} onChange={v => setCardio(c => ({ ...c, distance: v }))} placeholder="2.0" suffix="mi" />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-xs font-semibold text-slate-500">Incline</span>
+                <NumberField value={cardio.incline} onChange={v => setCardio(c => ({ ...c, incline: v }))} placeholder="6" suffix="%" />
+              </label>
+            </div>
+          ) : (
+            <div className="mb-4 flex flex-col gap-4">
+              {exercises.map((ex, exi) => (
+                <div key={ex.id} className="rounded-xl bg-slate-50 p-3">
+                  <div className="mb-2 flex items-center gap-2">
+                    <input
+                      value={ex.name} placeholder={`Exercise ${exi + 1}`}
+                      onChange={e => updateExercise(ex.id, { name: e.target.value })}
+                      className="flex-1 rounded-lg border border-slate-300 px-3 py-2.5 text-base font-medium focus:border-co-blue focus:outline-none focus:ring-1 focus:ring-co-blue" />
+                    {exercises.length > 1 && (
+                      <button onClick={() => removeExercise(ex.id)} className="shrink-0 rounded-lg px-2 py-2 text-slate-400 hover:bg-slate-200 hover:text-red-500" aria-label="Remove exercise">✕</button>
+                    )}
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    <div className="flex gap-2 px-1 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                      <span className="w-7">Set</span>
+                      <span className="flex-1">Weight</span>
+                      <span className="flex-1">Reps</span>
+                      <span className="w-9"></span>
+                    </div>
+                    {ex.sets.map((s, si) => (
+                      <div key={si} className="flex items-center gap-2">
+                        <span className="w-7 text-center text-sm font-bold text-slate-400 tabular-nums">{si + 1}</span>
+                        <NumberField value={s.weight} onChange={v => updateSet(ex.id, si, { weight: v })} placeholder="lb" suffix="lb" />
+                        <NumberField value={s.reps} onChange={v => updateSet(ex.id, si, { reps: v })} placeholder="reps" />
+                        <button onClick={() => removeSet(ex.id, si)} disabled={ex.sets.length === 1}
+                          className="w-9 shrink-0 rounded-lg py-2 text-slate-400 enabled:hover:bg-slate-200 enabled:hover:text-red-500 disabled:opacity-30" aria-label="Remove set">✕</button>
+                      </div>
+                    ))}
+                    <button onClick={() => addSet(ex.id)} className="mt-1 self-start rounded-lg px-2 py-1 text-sm font-semibold text-co-blue hover:bg-co-blue/10">+ Add set</button>
+                  </div>
+                </div>
+              ))}
+              <button onClick={addExercise} className="rounded-xl border-2 border-dashed border-slate-300 py-3 text-sm font-semibold text-slate-500 hover:border-co-blue hover:text-co-blue">+ Add exercise</button>
+            </div>
+          )}
+
+          <label className="mb-4 block">
+            <span className="mb-1 block text-xs font-semibold text-slate-500">Notes</span>
+            <textarea value={notes} onChange={e => setNotes(e.target.value)} rows={2} placeholder="How did it feel? PRs, energy, etc."
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-base focus:border-co-blue focus:outline-none focus:ring-1 focus:ring-co-blue" />
+          </label>
+
+          <div className="flex gap-3">
+            <button onClick={onCancel} className="flex-1 rounded-xl border border-slate-300 py-3 text-base font-semibold text-slate-600 hover:bg-slate-50">Cancel</button>
+            <button onClick={handleSave} className="flex-1 rounded-xl bg-co-blue py-3 text-base font-semibold text-white shadow-sm hover:bg-co-navy">Save workout</button>
+          </div>
+        </div>
+      );
+    }
+
+    function WorkoutCard({ entry, onDelete }) {
+      const [confirm, setConfirm] = useState(false);
+      const isCardio = entry.type === 'Zone 2';
+      return (
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="mb-2 flex items-start justify-between">
+            <div className="flex items-center gap-2">
+              <Tag color={TYPE_COLOR[entry.type] || 'slate'}>{entry.type}</Tag>
+              <span className="text-sm font-semibold text-slate-700">{prettyDate(entry.date)}</span>
+            </div>
+            {confirm ? (
+              <div className="flex items-center gap-1">
+                <button onClick={() => onDelete(entry.id)} className="rounded-lg bg-red-500 px-2 py-1 text-xs font-semibold text-white">Delete</button>
+                <button onClick={() => setConfirm(false)} className="rounded-lg px-2 py-1 text-xs text-slate-500">Cancel</button>
+              </div>
+            ) : (
+              <button onClick={() => setConfirm(true)} className="rounded-lg px-2 py-1 text-slate-300 hover:bg-slate-100 hover:text-red-500" aria-label="Delete">🗑</button>
+            )}
+          </div>
+
+          {isCardio ? (
+            <div className="flex flex-wrap gap-4 text-sm">
+              {entry.cardio?.duration != null && <span><span className="font-bold tabular-nums">{entry.cardio.duration}</span> <span className="text-slate-400">min</span></span>}
+              {entry.cardio?.distance != null && <span><span className="font-bold tabular-nums">{entry.cardio.distance}</span> <span className="text-slate-400">mi</span></span>}
+              {entry.cardio?.incline != null && <span><span className="font-bold tabular-nums">{entry.cardio.incline}</span><span className="text-slate-400">% incline</span></span>}
+            </div>
+          ) : (
+            <div className="flex flex-col gap-1.5">
+              {(entry.exercises || []).map((ex, i) => (
+                <div key={i} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 border-t border-slate-50 pt-1.5 first:border-0 first:pt-0">
+                  <span className="text-sm font-semibold text-slate-800">{ex.name}</span>
+                  <span className="text-xs text-slate-500">
+                    {ex.sets.map((s, si) => (
+                      <span key={si}>
+                        {si > 0 && <span className="text-slate-300"> · </span>}
+                        <span className="tabular-nums">{s.weight != null ? s.weight : '–'}×{s.reps != null ? s.reps : '–'}</span>
+                      </span>
+                    ))}
+                  </span>
+                </div>
+              ))}
+              {(!entry.exercises || entry.exercises.length === 0) && <span className="text-xs italic text-slate-400">No exercises logged</span>}
+            </div>
+          )}
+          {entry.notes && <p className="mt-2 rounded-lg bg-slate-50 px-2.5 py-1.5 text-xs text-slate-600">{entry.notes}</p>}
+        </div>
+      );
+    }
+
+    function WorkoutLog() {
+      const [workouts, setWorkouts] = useLocalStorage('rt_workouts', []);
+      const [adding, setAdding] = useState(false);
+
+      const sorted = useMemo(() =>
+        [...workouts].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (a.createdAt < b.createdAt ? 1 : -1))),
+        [workouts]);
+
+      const thisWeekCount = useMemo(() => {
+        const start = addDays(todayIso(), -(((weekdayOf(todayIso()) + 6) % 7))); // Monday
+        return workouts.filter(w => w.date >= start).length;
+      }, [workouts]);
+
+      function save(entry) { setWorkouts(ws => [...ws, entry]); setAdding(false); }
+      function del(id) { setWorkouts(ws => ws.filter(w => w.id !== id)); }
+
+      return (
+        <div>
+          <div className="mb-4 flex items-center justify-between">
+            <div className="flex gap-2">
+              <div className="rounded-xl bg-white px-3 py-2 text-center shadow-sm ring-1 ring-slate-100">
+                <div className="text-xl font-extrabold tabular-nums text-slate-900">{workouts.length}</div>
+                <div className="text-[11px] font-semibold uppercase text-slate-400">Total</div>
+              </div>
+              <div className="rounded-xl bg-white px-3 py-2 text-center shadow-sm ring-1 ring-slate-100">
+                <div className="text-xl font-extrabold tabular-nums text-co-blue">{thisWeekCount}</div>
+                <div className="text-[11px] font-semibold uppercase text-slate-400">This week</div>
+              </div>
+            </div>
+            {!adding && (
+              <button onClick={() => setAdding(true)} className="rounded-xl bg-co-blue px-4 py-3 text-base font-semibold text-white shadow-sm hover:bg-co-navy">+ Log</button>
+            )}
+          </div>
+
+          {adding && <div className="mb-4"><WorkoutForm onSave={save} onCancel={() => setAdding(false)} /></div>}
+
+          {sorted.length === 0 && !adding && (
+            <div className="rounded-2xl border-2 border-dashed border-slate-200 py-12 text-center">
+              <p className="text-4xl">🏋️</p>
+              <p className="mt-2 text-sm font-medium text-slate-500">No workouts yet</p>
+              <p className="text-xs text-slate-400">Tap “+ Log” to record your first session</p>
+            </div>
+          )}
+
+          <div className="flex flex-col gap-3">
+            {sorted.map(w => <WorkoutCard key={w.id} entry={w} onDelete={del} />)}
+          </div>
+        </div>
+      );
+    }
+
+    /* ============================================================
+       TAB 2b — BODY METRICS (weight, sleep, resting HR + trends)
+    ============================================================ */
+    const METRICS = [
+      { key: 'weight', label: 'Weight', suffix: 'lb',  color: '#003893', decimals: 1, goalDir: 'down' },
+      { key: 'sleep',  label: 'Sleep',  suffix: 'hrs', color: '#CE1126', decimals: 1, goalDir: 'up' },
+    ];
+
+    function fmt(v, decimals) {
+      if (v == null || Number.isNaN(v)) return '–';
+      return Number(v).toFixed(decimals);
+    }
+
+    function TrendChart({ points, color, suffix, decimals }) {
+      // points: [{ date, value }] already sorted ascending, value != null
+      const W = 340, H = 150, padL = 34, padR = 12, padT = 14, padB = 22;
+      if (points.length === 0) {
+        return <div className="flex h-36 items-center justify-center text-sm text-slate-400">No data yet for this metric</div>;
+      }
+      const values = points.map(p => p.value);
+      let min = Math.min(...values), max = Math.max(...values);
+      if (min === max) { min -= 1; max += 1; } // flat line padding
+      const range = max - min;
+      const innerW = W - padL - padR, innerH = H - padT - padB;
+      const xAt = i => padL + (points.length === 1 ? innerW / 2 : (i / (points.length - 1)) * innerW);
+      const yAt = v => padT + innerH - ((v - min) / range) * innerH;
+
+      const line = points.map((p, i) => `${i === 0 ? 'M' : 'L'}${xAt(i).toFixed(1)},${yAt(p.value).toFixed(1)}`).join(' ');
+      const area = `${line} L${xAt(points.length - 1).toFixed(1)},${(padT + innerH).toFixed(1)} L${xAt(0).toFixed(1)},${(padT + innerH).toFixed(1)} Z`;
+      const gid = 'g_' + color.replace('#', '');
+
+      return (
+        <svg viewBox={`0 0 ${W} ${H}`} className="w-full" style={{ touchAction: 'none' }}>
+          <defs>
+            <linearGradient id={gid} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={color} stopOpacity="0.18" />
+              <stop offset="100%" stopColor={color} stopOpacity="0" />
+            </linearGradient>
+          </defs>
+          {/* gridlines + y labels */}
+          {[max, (max + min) / 2, min].map((v, i) => {
+            const y = yAt(v);
+            return (
+              <g key={i}>
+                <line x1={padL} y1={y} x2={W - padR} y2={y} stroke="#e2e8f0" strokeWidth="1" />
+                <text x={padL - 5} y={y + 3} textAnchor="end" fontSize="9" fill="#94a3b8">{fmt(v, decimals)}</text>
+              </g>
+            );
+          })}
+          {points.length > 1 && <path d={area} fill={`url(#${gid})`} />}
+          {points.length > 1 && <path d={line} fill="none" stroke={color} strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />}
+          {points.map((p, i) => (
+            <circle key={i} cx={xAt(i)} cy={yAt(p.value)} r={points.length > 30 ? 1.5 : 3} fill="#fff" stroke={color} strokeWidth="2" />
+          ))}
+          {/* x labels: first & last */}
+          <text x={xAt(0)} y={H - 6} textAnchor="middle" fontSize="9" fill="#94a3b8">
+            {new Date(points[0].date + 'T00:00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
+          </text>
+          {points.length > 1 && (
+            <text x={xAt(points.length - 1)} y={H - 6} textAnchor="middle" fontSize="9" fill="#94a3b8">
+              {new Date(points[points.length - 1].date + 'T00:00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
+            </text>
+          )}
+        </svg>
+      );
+    }
+
+    function MetricForm({ existing, onSave, onCancel }) {
+      const [date, setDate] = useState(todayIso());
+      const [vals, setVals] = useState({ weight: '', sleep: '' });
+
+      // when the date matches an existing entry, prefill so the user edits rather than duplicates
+      useEffect(() => {
+        const e = existing[date];
+        setVals({
+          weight: e && e.weight != null ? String(e.weight) : '',
+          sleep: e && e.sleep != null ? String(e.sleep) : '',
+        });
+      }, [date, existing]);
+
+      function handleSave() {
+        const entry = { date };
+        METRICS.forEach(m => { entry[m.key] = vals[m.key] === '' ? null : Number(vals[m.key]); });
+        onSave(entry);
+      }
+      const hasAny = METRICS.some(m => vals[m.key] !== '');
+
+      return (
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <label className="mb-4 block">
+            <span className="mb-1 block text-xs font-semibold text-slate-500">Date</span>
+            <input type="date" value={date} onChange={e => setDate(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-base focus:border-co-blue focus:outline-none focus:ring-1 focus:ring-co-blue" />
+          </label>
+          <div className="mb-4 grid grid-cols-2 gap-3">
+            {METRICS.map(m => (
+              <label key={m.key} className="block">
+                <span className="mb-1 block text-xs font-semibold text-slate-500">{m.label}</span>
+                <NumberField value={vals[m.key]} onChange={v => setVals(s => ({ ...s, [m.key]: v }))} placeholder={m.suffix} suffix={m.suffix} />
+              </label>
+            ))}
+          </div>
+          <div className="flex gap-3">
+            <button onClick={onCancel} className="flex-1 rounded-xl border border-slate-300 py-3 text-base font-semibold text-slate-600 hover:bg-slate-50">Cancel</button>
+            <button onClick={handleSave} disabled={!hasAny}
+              className="flex-1 rounded-xl bg-co-blue py-3 text-base font-semibold text-white shadow-sm hover:bg-co-navy disabled:opacity-40">{existing[date] ? 'Update' : 'Save'} entry</button>
+          </div>
+        </div>
+      );
+    }
+
+    function BodyMetrics() {
+      // store as a map keyed by date so there's exactly one entry per day
+      const [entries, setEntries] = useLocalStorage('rt_metrics', {});
+      const [adding, setAdding] = useState(false);
+      const [active, setActive] = useState('weight');
+
+      const sortedDates = useMemo(() => Object.keys(entries).sort(), [entries]);
+
+      function save(entry) {
+        setEntries(prev => {
+          const next = { ...prev };
+          // drop a date entirely if every metric got cleared
+          const anyVal = METRICS.some(m => entry[m.key] != null);
+          if (anyVal) next[entry.date] = entry; else delete next[entry.date];
+          return next;
+        });
+        setAdding(false);
+      }
+      function del(date) {
+        setEntries(prev => { const n = { ...prev }; delete n[date]; return n; });
+      }
+
+      const meta = METRICS.find(m => m.key === active);
+      const points = useMemo(
+        () => sortedDates.map(d => ({ date: d, value: entries[d][active] })).filter(p => p.value != null),
+        [sortedDates, entries, active]
+      );
+
+      // latest value + delta vs previous reading for the active metric
+      const latest = points.length ? points[points.length - 1] : null;
+      const prev = points.length > 1 ? points[points.length - 2] : null;
+      const delta = latest && prev ? latest.value - prev.value : null;
+      const deltaGood = delta != null && delta !== 0 ? (meta.goalDir === 'down' ? delta < 0 : delta > 0) : null;
+
+      return (
+        <div>
+          <div className="mb-4 flex items-center justify-between">
+            <p className="text-sm text-slate-500">{sortedDates.length} {sortedDates.length === 1 ? 'entry' : 'entries'} logged</p>
+            {!adding && <button onClick={() => setAdding(true)} className="rounded-xl bg-co-blue px-4 py-3 text-base font-semibold text-white shadow-sm hover:bg-co-navy">+ Log</button>}
+          </div>
+
+          {adding && <div className="mb-4"><MetricForm existing={entries} onSave={save} onCancel={() => setAdding(false)} /></div>}
+
+          {/* metric selector */}
+          <div className="mb-3 grid grid-cols-2 gap-2">
+            {METRICS.map(m => {
+              const on = m.key === active;
+              return (
+                <button key={m.key} onClick={() => setActive(m.key)}
+                  className={`rounded-xl px-2 py-2.5 text-sm font-semibold transition ${on ? 'text-white shadow-sm' : 'bg-white text-slate-500 ring-1 ring-slate-200 hover:bg-slate-50'}`}
+                  style={on ? { backgroundColor: m.color } : undefined}>
+                  {m.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* current value + chart */}
+          <div className="mb-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="mb-1 flex items-end justify-between">
+              <div>
+                <span className="text-3xl font-extrabold tabular-nums" style={{ color: meta.color }}>{latest ? fmt(latest.value, meta.decimals) : '–'}</span>
+                <span className="ml-1 text-sm font-medium text-slate-400">{meta.suffix}</span>
+              </div>
+              {delta != null && delta !== 0 && (
+                <span className={`text-sm font-semibold tabular-nums ${deltaGood ? 'text-emerald-600' : 'text-red-500'}`}>
+                  {delta > 0 ? '▲' : '▼'} {fmt(Math.abs(delta), meta.decimals)} {meta.suffix}
+                </span>
+              )}
+            </div>
+            <TrendChart points={points} color={meta.color} suffix={meta.suffix} decimals={meta.decimals} />
+          </div>
+
+          {/* recent entries */}
+          {sortedDates.length > 0 && (
+            <>
+              <h2 className="mb-2 text-sm font-bold uppercase tracking-wide text-slate-400">History</h2>
+              <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-100 text-[11px] font-semibold uppercase text-slate-400">
+                      <th className="px-3 py-2 text-left">Date</th>
+                      {METRICS.map(m => <th key={m.key} className="px-2 py-2 text-right">{m.label}</th>)}
+                      <th className="w-8"></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[...sortedDates].reverse().map(d => (
+                      <tr key={d} className="border-b border-slate-50 last:border-0">
+                        <td className="px-3 py-2.5 font-medium text-slate-700">{prettyDate(d)}</td>
+                        {METRICS.map(m => (
+                          <td key={m.key} className="px-2 py-2.5 text-right tabular-nums text-slate-600">{fmt(entries[d][m.key], m.decimals)}</td>
+                        ))}
+                        <td className="pr-2 text-right">
+                          <button onClick={() => del(d)} className="rounded-lg px-1.5 py-1 text-slate-300 hover:text-red-500" aria-label="Delete entry">🗑</button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          {sortedDates.length === 0 && !adding && (
+            <div className="rounded-2xl border-2 border-dashed border-slate-200 py-12 text-center">
+              <p className="text-4xl">📈</p>
+              <p className="mt-2 text-sm font-medium text-slate-500">No metrics yet</p>
+              <p className="text-xs text-slate-400">Tap “+ Log” to record weight or sleep</p>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // Export/import a JSON backup of all logged data — the safety net against storage eviction.
+    const BACKUP_KEYS = ['rt_workouts', 'rt_metrics'];
+
+    function BackupBar() {
+      const [msg, setMsg] = useState('');
+
+      function exportData() {
+        const data = { app: 'rutina', version: 1, exportedAt: new Date().toISOString(), data: {} };
+        BACKUP_KEYS.forEach(k => {
+          try { data.data[k] = JSON.parse(window.localStorage.getItem(k) || 'null'); } catch (e) { data.data[k] = null; }
+        });
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `rutina-backup-${todayIso()}.json`;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setMsg('Backup downloaded ✓');
+      }
+
+      function importData(e) {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          try {
+            const parsed = JSON.parse(reader.result);
+            const payload = parsed && parsed.data ? parsed.data : parsed;
+            if (!payload || typeof payload !== 'object') throw new Error('bad file');
+            const found = BACKUP_KEYS.filter(k => k in payload);
+            if (found.length === 0) throw new Error('no data');
+            if (!window.confirm(`Restore ${found.join(' + ')}? This replaces your current data.`)) return;
+            found.forEach(k => window.localStorage.setItem(k, JSON.stringify(payload[k])));
+            window.location.reload();
+          } catch (err) {
+            setMsg('Could not read that file ✕');
+          }
+        };
+        reader.readAsText(file);
+        e.target.value = '';
+      }
+
+      return (
+        <div className="mt-8 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <h2 className="text-sm font-bold text-slate-800">Backup &amp; Restore</h2>
+          <p className="mb-3 mt-0.5 text-xs text-slate-500">Save a copy of your workouts &amp; metrics, or restore from a file. Keep a backup in case the browser clears storage.</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <button onClick={exportData} className="rounded-xl bg-co-blue px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-co-navy">⬇ Export backup</button>
+            <label className="cursor-pointer rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+              ⬆ Restore from file
+              <input type="file" accept="application/json,.json" onChange={importData} className="hidden" />
+            </label>
+            {msg && <span className="text-xs font-medium text-slate-500">{msg}</span>}
+          </div>
+        </div>
+      );
+    }
+
+    function Tracker() {
+      const [section, setSection] = useLocalStorage('rt_tracker_section', 'workout');
+      return (
+        <div className="mx-auto max-w-2xl px-4 py-5">
+          <div className="mb-4">
+            <h1 className="text-2xl font-extrabold tracking-tight">Tracker</h1>
+          </div>
+          {/* sub-nav */}
+          <div className="mb-5 inline-flex rounded-xl bg-slate-200/70 p-1">
+            <button onClick={() => setSection('workout')}
+              className={`rounded-lg px-4 py-2 text-sm font-semibold transition ${section === 'workout' ? 'bg-co-blue text-white shadow-sm' : 'text-slate-500'}`}>Workout Log</button>
+            <button onClick={() => setSection('metrics')}
+              className={`rounded-lg px-4 py-2 text-sm font-semibold transition ${section === 'metrics' ? 'bg-co-blue text-white shadow-sm' : 'text-slate-500'}`}>Body Metrics</button>
+          </div>
+          {section === 'workout' ? <WorkoutLog /> : <BodyMetrics />}
+          <BackupBar />
+        </div>
+      );
+    }
+
+    /* ============================================================
+       APP SHELL + TOP NAV
+    ============================================================ */
+    function App() {
+      const [tab, setTab] = useLocalStorage('rt_tab', 'routine');
+      return (
+        <div className="min-h-screen pb-6">
+          <header className="sticky top-0 z-20 bg-white/90 backdrop-blur shadow-sm">
+            {/* Colombian flag stripe: yellow (half), blue, red */}
+            <div className="flex h-1.5 w-full">
+              <div className="flex-[2] bg-co-yellow"></div>
+              <div className="flex-1 bg-co-blue"></div>
+              <div className="flex-1 bg-co-red"></div>
+            </div>
+            <nav className="mx-auto flex max-w-2xl items-center gap-1 px-4 py-2">
+              <span className="mr-2 hidden text-sm font-extrabold sm:block">
+                <span className="text-co-blue">Rutina</span> <span className="align-middle">🇨🇴</span>
+              </span>
+              <button onClick={() => setTab('routine')}
+                className={`flex-1 rounded-xl py-2.5 text-sm font-bold transition sm:flex-none sm:px-5 ${tab === 'routine' ? 'bg-co-blue text-white shadow-sm' : 'text-slate-500 hover:bg-slate-100'}`}>
+                Daily Routine
+              </button>
+              <button onClick={() => setTab('tracker')}
+                className={`flex-1 rounded-xl py-2.5 text-sm font-bold transition sm:flex-none sm:px-5 ${tab === 'tracker' ? 'bg-co-blue text-white shadow-sm' : 'text-slate-500 hover:bg-slate-100'}`}>
+                Tracker
+              </button>
+            </nav>
+          </header>
+          <main className="safe-bottom">
+            {tab === 'routine' ? <DailyRoutine /> : <Tracker />}
+          </main>
+          <footer className="mx-auto mt-2 max-w-2xl px-4 text-center">
+            <div className="mx-auto mb-2 flex h-1 w-24 overflow-hidden rounded-full">
+              <div className="flex-[2] bg-co-yellow"></div>
+              <div className="flex-1 bg-co-blue"></div>
+              <div className="flex-1 bg-co-red"></div>
+            </div>
+            <p className="text-[11px] text-slate-400">Hecho con disciplina 🇨🇴</p>
+          </footer>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+
+  <script>
+    // register the service worker for offline support (needs HTTPS or localhost)
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', function () {
+        navigator.serviceWorker.register('./sw.js').catch(function (e) {
+          console.warn('Service worker registration failed:', e);
+        });
+      });
+    }
+  </script>
+</body>
+</html>
